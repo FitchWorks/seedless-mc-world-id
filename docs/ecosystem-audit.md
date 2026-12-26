@@ -17,7 +17,7 @@ Working notes for Phase 1. Before we settle on any design, we want to answer the
 
 - Horizon (`server-terrain`, `lod::summarize`, `world_update.rs`, disk cache limits, `horizon-mod-api`)
 - Distant Horizons (`Distant_Horizons_server_data`, `serverFolderNameMode`, `serverKey`, SQLite layout)
-- Bobby (`.bobby/<address>/<seed>/<namespace>/<level>/` region files)
+- Bobby (`.bobby/<address>/<seed>/<namespace>/<level>/` region files and its existing `dynamic-multi-world` option)
 - Voxy (local storage keying and background threading)
 
 ### Minimap and world-map mods
