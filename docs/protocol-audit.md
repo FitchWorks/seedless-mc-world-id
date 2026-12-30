@@ -59,24 +59,43 @@ Working notes for Phase 1 research. The goal is to document what servers and pro
   * On Velocity, `minecraft:register` handshakes often only complete cleanly on the initial server join. As documented in `TeamJM/journeymap#783`, same-dimension backend hops can leave the client unaware of the switch, so client-initiated `worldinfo:world_id` queries never fire unless the server pushes the ID.
   * Modded clients registering many plugin channels routinely get kicked by Spigot/Paper backends with `Invalid payload REGISTER!`, requiring `-Dpaper.disableChannelLimit=true`.
   * Plugins like `MapModCompanion` require double-installation and separate configs (`config.yml` vs. `config.toml`) on both the proxy and every backend.
-* **To map:** Exact Configuration-phase vs. Play-phase packet order on Velocity modern forwarding, Velocity legacy forwarding, and BungeeCord.
+* **Verified from source:**
+  * Velocity (`PaperMC/Velocity` `dev/4.0.0`, `ConnectedPlayer.switchToConfigState`, `TransitionSessionHandler.handle(JoinGamePacket)`, `ClientPlaySessionHandler.handleBackendJoinGame` / `doFastClientServerSwitch`): switching backends can send `StartUpdatePacket` (`StartConfiguration`) to re-enter Configuration (closing any open bundle first); once the new backend sends `JoinGame`, non-legacy-Forge 1.16+ clients receive `JoinGame` followed by `Respawn` (`RespawnPacket.fromJoinGame`, no dummy dimension respawn). Velocity also replays `minecraft:register` for both proxy channels and `player.getClientsideChannels()` to the new backend.
+  * BungeeCord (`SpigotMC/BungeeCord` `master`, `ServerConnector.cutThrough` and `ServerConnector.handleLogin`): for 1.20.2+ clients switching from an existing server, `cutThrough` closes any open bundle and sends `StartConfiguration`. On `Login`, 1.16+ clients receive `Login` followed by `Respawn` (the dummy intermediate dimension respawn only runs for `< 1.16`). BungeeCord replays `minecraft:register` with `user.getPendingConnection().getRegisteredChannels()` to the new backend.
+  * For world identity: a 26.4 client receives `StartConfiguration` and/or `JoinGame` + `Respawn` even when both backends stay in `minecraft:overworld`, so those events always give a clean boundary to re-arm identification. (Note: `ConnectedPlayer.switchToConfigState` caller path inside Velocity's config-switch flow was not traced beyond the method itself.)
 
 ### Paper, Purpur, and Folia with Multiverse (same-dimension switches)
 * **Observed behavior:** Teleporting between two Overworld-type Multiverse worlds (`world` → `resource_world`) happens inside a single backend server over a single `Respawn` packet with the same `minecraft:overworld` dimension name and no proxy reconnect.
 * **What breaks in real play:**
   * Without the pre-26.4 hashed seed in `PlayerSpawnInfo`, the client receives zero vanilla signal that the world changed.
   * Folia introduces extra plugin dependencies (e.g., PacketEvents) for world-ID companion plugins.
-* **To map:** Exact `Respawn` packet fields (dimension, `keepData` flags, spawn position) sent by Paper/Purpur/Folia during a same-dimension Multiverse teleport.
+* **Verified from source (vanilla 26.4.1):**
+  * Server (`net.minecraft.server.level.ServerPlayer.teleport`, lines 1213–1245): when `newLevel.dimension() != lastDimension`, sends `ClientboundRespawnPacket(createCommonSpawnInfo(newLevel), (byte)3)` (`KEEP_ALL_DATA = KEEP_ATTRIBUTE_MODIFIERS | KEEP_ENTITY_DATA`), then `ClientboundChangeDifficultyPacket`, permission level, abilities, level info, player info, effects, and post effects. Same-dimension `teleport` sends only position/teleport packets and no `Respawn`.
+  * Client (`net.minecraft.client.multiplayer.ClientPacketListener.handleRespawn`, lines 1208–1268): checks `dimensionChanged = dimensionKey != oldDimensionKey`. When a plugin or server sends a `Respawn` whose dimension key matches the current one (like Multiverse `world` → `resource_world`, both `minecraft:overworld`), the client does not create a new `ClientLevel` or call `minecraft.setLevel(...)`.
+  * For world identity: mods that only hook level load/unload events (`LevelEvent.Load`, `client_level_load`) miss same-dimension `Respawn` switches completely. Paper/Purpur/Folia and Multiverse-specific patches (exact `keepData` flags on custom world teleports) remain unverified from source.
 
 ### Server-side ViaVersion fronting 1.21.x or 26.3 backends for a 26.4 client
 * **Observed behavior:** Minecraft 26.4 removed the 64-bit hashed biome seed from `PlayerSpawnInfo` (login and respawn packets). Server-side ViaVersion strips the hashed seed when translating 1.21.x–26.3 backends for 26.4 clients.
 * **What breaks in real play:**
   * Third-party plugin channels can silently drop or desync across mixed client/server versions (pre-1.13 `world_id` vs. 1.13+ `worldinfo:world_id`, or 1.20.2+ Configuration-phase handshakes).
-* **To map:** Whether ViaVersion forwards `worldinfo:world_id`, `xaeroworldmap:main`, and `distant_horizons:world_control` untouched in both Play and Configuration phases.
+* **Verified from source:**
+  * `ViaVersion/ViaVersion` `master` (`protocols/v26_3to26_4/rewriter/EntityPacketRewriter26_4.java` and `Protocol26_3To26_4.java`):
+  * On both `LOGIN` and `RESPAWN`, `storeBiomeZoomSeed(wrapper)` reads the `long` hashed seed into `ProtocolStorables26_4` (so ViaVersion can zoom 4×4×4 biomes into 1×1×1 blocks inside chunks before sending them) and drops the `Debug` boolean. The seed is never forwarded to the 26.4 client.
+  * `Protocol26_3To26_4` does not cancel or rewrite clientbound `CUSTOM_PAYLOAD` packets in either Play or Configuration (it only cancels serverbound `minecraft:mod_list` in Configuration), so `worldinfo:world_id`, `xaeroworldmap:main`, `distant_horizons:msg`, and similar channels pass through untouched on 26.3→26.4. (Legacy pre-1.13 `world_id` renaming in older ViaVersion protocol steps was not checked.)
 
 ### Server-initiated transfers (`ClientboundTransferPacket`)
 * **Observed behavior:** Minecraft 26.4 introduced handshake Connection Properties (`play.example.com?key=value` and server-transfer properties), but those flow *client-to-server* so backends know where a player transferred from—they do not give the client a server-generated world ID.
-* **To map:** Whether `ClientboundTransferPacket` changes the effective `host:port` cache key (e.g., transferring to a different port or subdomain) and how cookies/connection properties behave across transfers.
+* **Verified from source:**
+  * Vanilla 26.4.1 client (`net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl.handleTransfer`, lines 328–345): disconnects the current connection, builds a new `ServerAddress(packet.host(), packet.port(), QueryProperties.fromMap(packet.properties()))`, and calls `ConnectScreen.startConnecting(..., address, this.serverData, false, new TransferState(...))`.
+  * Notice the split: the socket connects to the new `host:port` (carrying cookies and query properties), while `this.serverData` still points at the original server-list entry. Mods keyed on `ServerData.ip` stay under the original proxy address; mods keyed on the live `ServerAddress` split into a separate folder per transferred `host:port`.
+  * On ViaVersion 26.3→26.4 (`Protocol26_3To26_4.handleTransfer`), host and port pass through and `0` properties (`VAR_INT 0`) are written.
+
+### What this means for a world-identity resolver
+Events that must re-arm world identification (even when the dimension key stays `minecraft:overworld`):
+* Every `Login` / `JoinGame` packet (new connection or proxy backend switch)
+* Every `StartConfiguration` (re-entering Configuration phase on 1.20.2+ proxies)
+* Every `Respawn` packet, including same-dimension respawns where vanilla skips creating a new `ClientLevel`
+* Every `ClientboundTransferPacket` reconnect (and decide explicitly whether the outer cache key is `ServerData.ip` or the live transfer `ServerAddress` — `ServerData.ip` keeps a proxy's worlds under one folder even when players bounce across ports, while chunk matching still separates distinct backends)
 
 ---
 
