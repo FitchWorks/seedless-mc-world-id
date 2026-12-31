@@ -56,30 +56,37 @@ Checked `crates/horizon-client-render/src/server_terrain.rs`, `crates/horizon-cl
 5. **Threading and merging:** `ServerTerrain` already shares `Arc<Self>` behind a mutex on background sampler threads with an in-memory region presence array (`present: [bool; 1024]`), so checking multiple candidate folders for non-overlapping chunks is a few nanosecond bitmap lookups before touching disk.
 6. **Takeaways for our design:** Horizon doesn't need to borrow Bobby's heavy full-chunk bitset — it already has column spans (including bedrock) on worker threads and fast region bitmaps. The two must-fixes are replacing `remove_dir_all` with separate folders + churn-safe eviction (since `#27674` doesn't cover `server-terrain/`) and re-arming checks on every `Respawn`.
 
-### Distant Horizons (slice 2c — ecosystem research; source slice pending for `#1385`)
+### Distant Horizons (`distant-horizons-team/distant-horizons`, slice 2c)
 
-1. **Folder layout:** `Distant_Horizons_server_data/<serverFolder>/<dim>[@hashedSeed]/DistantHorizons.sqlite`. Yes, it exposes a `serverFolderNameMode` setting (`NAME_ONLY` by default, plus IP/port variants), which confuses players.
-2. **Signals used:** `serverFolderNameMode` + pre-26.4 hashed seed, or an explicit server-sent `serverKey` / `levelKeyPrefix` (+ auto-generated `serverId` to prevent collisions between two servers picking `serverKey = "smp"`). DH previously shipped a client-side **Multiverse Similarity percent** terrain matcher, then removed it in DH 2.3.0 because similarity matching produced confusing false splits and merges.
-3. **What breaks:**
-   * `NAME_ONLY` default merges unrelated servers if the player leaves the default `"Minecraft Server"` display name, rendering distant mountains from Server A inside Server B (GitLab `#1202`).
-   * Renaming a server entry in the multiplayer list (e.g., `"SMP 26.3"` → `"SMP 26.4"`) silently orphans gigabytes of SQLite LODs.
-   * Turning on `serverKey` later on an established server strands existing client-side caches until players manually rename folders.
-   * 26.4's removal of the hashed seed re-opens proxy/multiverse collisions on servers without DH server support.
-4. **Notable issues:** GitLab `#1202` (cross-server LOD bleed under `NAME_ONLY`), `#1385` (pending direct repo/issue inspection).
-5. **Threading and merging:** Uses per-world SQLite databases (`DistantHorizons.sqlite`). Rebinding an existing SQLite path via an alias manifest is far safer and faster than copying multi-gigabyte SQLite files on disk.
-6. **Takeaways for our design:** Never default to player-editable server display names, and decouple SQLite database paths from external IDs so turning on `serverKey` or upgrading to 26.4 never orphans existing databases.
+Checked `ClientLevelWrapper.java` (lines 445–505), `ClientOnlySaveStructure.java`, `ChunkHashRepo.java`, `AbstractDhRepo.java`, and GitLab `work_items/1385`.
 
-### Voxy (slice 2d — ecosystem research; source slice pending for threading internals)
+1. Folder layout: `Distant_Horizons_server_data/<serverFolderName>/<dhIdentifier>/DistantHorizons.sqlite`. `serverFolderName` comes from `serverFolderNameMode` (`NAME_ONLY` by default, plus `IP_ONLY`, `NAME_IP`, `NAME_IP_PORT`, `NAME_IP_PORT_MC_VERSION`). `dhIdentifier` is `<hashedSeedEncoded>@<dimension>` (with `:` escaped to `@@`). On 26.4, `ClientLevelWrapper.getHashedSeed()` has `// TODO MC 26.4 removed the hashed seed from CommonPlayerSpawnInfo; return 0;`, so all seedless 26.4 worlds collapse into `0000000000000@minecraft@@overworld`. If the server speaks `distant_horizons:msg` (`IServerKeyedClientLevel`), `ClientOnlySaveStructure` switches completely to `<serverKey>/<serverLevelKey>`.
+2. Signals used: `serverKey` + `levelKeyPrefix` (and server-side `serverId` to stop two servers picking `"smp"` from colliding) when DH server support is present; otherwise `biomeZoomSeed` (dropped in 26.4 → `0`) + dimension name. `ClientOnlySaveStructure` also exposes an official API override hook (`IDhApiSaveStructure.overrideFilePath(saveFolder, levelWrapper)` via `OverrideInjector`). DH previously shipped a client-side Multiverse Similarity percent matcher and removed it in 2.3.0 because it caused confusing false splits and merges.
+3. What breaks (adversarial findings):
+   - Pre-26.4 `<seed-hash>@minecraft@@overworld` folders are ignored on 26.4, and proxy sub-worlds (lobby + main survival) overwrite each other inside `0000000000000@minecraft@@overworld` (`work_items/1385`).
+   - `NAME_ONLY` default merges unrelated servers if the player leaves `"Minecraft Server"` as the display name, rendering distant mountains from Server A inside Server B (GitLab `#1202`), and renaming a server entry orphans gigabytes of SQLite LODs.
+   - Turning on `serverKey` later on an established server switches straight to `<serverKey>/<serverLevelKey>` without checking existing client-only folders, stranding players' caches.
+   - `ClientOnlySaveStructure` caches `levelWrapperToFileMap` in a `ConcurrentHashMap<ILevelWrapper, File>` on first lookup, so late folder adoption or rebinding has to invalidate that entry and reopen the level's repos.
+   - None of the five `serverFolderNameMode` options separate proxy backends, since all backends share the same name, IP, port, and MC version.
+4. Notable issues: GitLab `#1202` (cross-server LOD bleed under `NAME_ONLY`) and `#1385` (26.4 `0000000000000` collision and pre-26.4 cache orphaning).
+5. Threading and merging: `AbstractDhRepo` uses `jdbc:sqlite` with per-thread `Connection`s (`connectionByThread`), and `DistantHorizons.sqlite` already stores per-chunk hashes in a `ChunkHash` table (`ChunkPosX`, `ChunkPosZ`, `ChunkHash`). Aliasing an existing SQLite path is instant and zero-copy; background merging of a temporary DB into an existing one (`ATTACH DATABASE` + `INSERT OR REPLACE` after closing the temporary repo) is practical without blocking rendering.
+6. Takeaways for our design: never default to player-editable display names, and decouple SQLite paths from external IDs so turning on `serverKey` or upgrading to 26.4 never strands existing databases. `IDhApiSaveStructure` gives a clean official integration seam for a shared Java world-identity library, and `ChunkHash` means DH already computes per-chunk digests on disk.
 
-1. **Folder layout:** `.voxy/saves/<server_address>/<world_hash>/storage/` (RocksDB databases). No manual folder-naming mode required, scoped by server address string.
-2. **Signals used:** Server address + dimension + pre-26.4 hashed seed. In response to 26.4, community PR `#779` (`valkdzx:multiplayer-world-fingerprint`) introduces terrain fingerprinting.
-3. **What breaks:**
-   * Switching proxy backends without a server ID renders ghost LODs from the previous world (`MCRcortex/voxy#188`).
-   * Temporary worlds (minigames, resource worlds, event lobbies) accumulate permanently in `.voxy/saves` with no in-game cleanup screen (`MCRcortex/voxy#331`).
-   * Manual folder recovery is fragile: copying or merging RocksDB files (`MANIFEST` + `.sst`) by hand frequently causes freezes or corruption (`MCRcortex/voxy#324`), prompting standalone community recovery tools like `peakaru/give-my-map-back`.
-4. **Notable issues:** `MCRcortex/voxy#188` (proxy ghost LODs), `#331` (unbounded lobby clutter / no cleanup UI), `#324` (RocksDB corruption on manual merge), PR `#779` (26.4 world fingerprinting).
-5. **Threading and merging:** RocksDB storage is sensitive to manual file manipulation; background merging or alias-manifest rebinding must happen strictly through the DB engine or opaque UUID folders rather than raw file copies.
-6. **Takeaways for our design:** Add two-tier SLRU eviction (Probation vs. Protected) so lobby churn never fills disk or evicts established survival worlds, and provide a simple cache-management UI with pinning.
+### Voxy (`MCRcortex/voxy`, slice 2d)
+
+Checked `WorldIdentifier.java`, `VoxelIngestService.java`, `RocksDBStorageBackend.java`, issues `#505`, `#812`, `#331`, `#188`, `#324`, and PRs `#779` and `#799`.
+
+1. Folder layout: `.voxy/saves/<server_address>/<world_id>/storage/` (RocksDB). No manual folder-naming mode; scoped by server address string. Historically `<world_id>` was `sha256(biomeSeed + key)`, and PR `#799` (open 26.4 port) falls back to `0` on multiplayer clients. On current `HEAD`, `WorldIdentifier.java` has already dropped `biomeSeed` completely and now keys folders by `<dimension_type>/<dimension_key>` (e.g., `overworld/overworld`).
+2. Signals used: on `HEAD`, only `ResourceKey<DimensionType>` + `ResourceKey<Level>` (no seed, no server packet). Earlier PR `#779` (`valkdzx:multiplayer-world-fingerprint`) tried fingerprinting from spawn + border packets rather than terrain, and was closed with `"ai wont be accepted"` due to a Claude Code footer.
+3. What breaks (adversarial findings):
+   - Earlier seed-based hashing had two painful bugs: omitting `dimension_type` made two proxy worlds with the same seed and key open the same RocksDB twice and crash with `RocksDBException: Failed to create lock file` (`#505`), while servers with FakeSeed plugins or `generate-random-seeds-for-all: true` created a new folder on every relog (`#812`, up to 96 folders / ~8 GB reported in `#779`).
+   - Dropping `biomeSeed` on `HEAD` fixes `#505` and `#812`, but now gives zero separation between proxy backends that share standard `minecraft:overworld` (`overworld/overworld`) — lobby, survival, and creative all write into the same RocksDB database (`#188`).
+   - Temporary worlds (minigames, resource worlds, event lobbies) accumulate permanently in `.voxy/saves` with no cleanup UI (`#331`).
+   - Manual folder recovery is fragile: copying or merging RocksDB files (`MANIFEST` + `.sst`) by hand frequently causes freezes or corruption (`#324`), prompting community recovery tools like `peakaru/give-my-map-back`.
+   - Any upstream Voxy contribution must be human-authored — maintainers strictly reject AI-generated PRs (`#779`).
+4. Notable issues: `#505` (RocksDB lock crash on Velocity), `#812` (FakeSeed / random-seed relog folder spam), `#188` (proxy ghost LODs), `#331` (no cleanup UI per server + dimension), `#324` (RocksDB corruption on manual merge), `#807` / PR `#799` (26.4 port).
+5. Threading and merging: `VoxelIngestService` processes `LevelChunkSection`s asynchronously on Voxy's `ServiceManager` worker pool (`Ingest service`), while `RocksDBStorageBackend` holds an exclusive OS `LOCK` file per database with two column families (`world_sections` and `id_mappings`). Because `id_mappings` is a per-database block/biome `Mapper` table, you cannot raw-copy `world_sections` bytes from one RocksDB into another without remapping every section through the target DB's `Mapper`.
+6. Takeaways for our design: Voxy's exclusive RocksDB lock and per-DB `id_mappings` table make post-hoc database merging much heavier than in Bobby or DH. Deferring `WorldEngine` / RocksDB open until a world ID resolves (via `worldinfo:world_id` on tick 0, or a fast background 4-chunk probe before opening storage) is far cleaner for Voxy than opening a temporary RocksDB and remapping it later, and two-tier eviction (temporary vs established worlds) avoids `#331` lobby clutter.
 
 ---
 
